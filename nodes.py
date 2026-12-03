@@ -155,11 +155,18 @@ def _attn_kv(attn, x, freqs, mask=None, kv_capture=None, kv_cache=None,
              transformer_options={}):
     """comfy krea2 ``Attention.forward`` with optional K/V capture or cached-K/V
     injection. Both happen post-RoPE and pre-GQA-expansion."""
+    transformer_patches = transformer_options.get("patches", {})
+    extra_options = transformer_options.copy()
     q, k, v, gate = attn.wq(x), attn.wk(x), attn.wv(x), attn.gate(x)
     q = rearrange(q, "B L (H D) -> B H L D", H=attn.heads)
     k = rearrange(k, "B L (H D) -> B H L D", H=attn.kvheads)
     v = rearrange(v, "B L (H D) -> B H L D", H=attn.kvheads)
     q, k = attn.qknorm(q, k)
+    if "block_index" in transformer_options and "attn1_patch" in transformer_patches:
+        for p in transformer_patches["attn1_patch"]:
+            out = p(q, k, v, pe=freqs, attn_mask=mask, extra_options=extra_options)
+            q, k, v = out.get("q", q), out.get("k", k), out.get("v", v)
+            freqs, mask = out.get("pe", freqs), out.get("attn_mask", mask)
     if freqs is not None:
         q, k = apply_rope(q, k, freqs)
     if kv_capture is not None:
@@ -277,7 +284,8 @@ def _forward_with_refs(self, x, timesteps, context, ref_latents, transformer_opt
 
     freqs = self.pe_embedder(pos)
 
-    for block in self.blocks:
+    for i, block in enumerate(self.blocks):
+        transformer_options["block_index"] = i
         combined = _block_ref_forward(
             block, combined, tvec, tvec0, split, freqs, transformer_options
         )
@@ -376,7 +384,8 @@ def _forward_with_cached_refs(self, x, timesteps, context, ref_kv, transformer_o
 
     freqs = self.pe_embedder(pos)
 
-    for block, kv in zip(self.blocks, ref_kv):
+    for i, (block, kv) in enumerate(zip(self.blocks, ref_kv)):
+        transformer_options["block_index"] = i
         combined = _block_kv_forward(
             block, combined, tvec, freqs, kv_cache=kv,
             transformer_options=transformer_options,
@@ -480,21 +489,22 @@ class Krea2OstrisEditModelPatch:
         # refs coexist.
         state = {"last_sigma": None, "caches": {}}
 
-        def forward(
+        def _inner_forward(
             x,
             timesteps,
             context,
             attention_mask=None,
-            transformer_options={},
             ref_latents=None,
+            transformer_options={},
             **kwargs,
         ):
             if ref_latents is None or len(ref_latents) == 0:
-                return orig_forward(
+                return dit._forward(
                     x,
                     timesteps,
                     context,
                     attention_mask=attention_mask,
+                    ref_latents=ref_latents,
                     transformer_options=transformer_options,
                     **kwargs,
                 )
@@ -530,11 +540,36 @@ class Krea2OstrisEditModelPatch:
                 dit, x, timesteps, context, ref_kv, transformer_options
             )
 
+        def forward(
+            x,
+            timesteps,
+            context,
+            attention_mask=None,
+            ref_latents=None,
+            transformer_options={},
+            **kwargs,
+        ):
+            return comfy.patcher_extension.WrapperExecutor.new_class_executor(
+                _inner_forward,
+                dit,
+                comfy.patcher_extension.get_all_wrappers(
+                    comfy.patcher_extension.WrappersMP.DIFFUSION_MODEL,
+                    transformer_options,
+                ),
+            ).execute(
+                x,
+                timesteps,
+                context,
+                attention_mask,
+                ref_latents,
+                transformer_options,
+                **kwargs,
+            )
+
         m.add_object_patch("extra_conds", extra_conds)
         m.add_object_patch("extra_conds_shapes", extra_conds_shapes)
         m.add_object_patch("diffusion_model.forward", forward)
         return (m,)
-
 
 NODE_CLASS_MAPPINGS = {
     "TextEncodeKrea2OstrisEdit": TextEncodeKrea2OstrisEdit,
